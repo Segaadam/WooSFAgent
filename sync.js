@@ -259,24 +259,46 @@ async function sf(path, opts = {}) {
   const label = `Salesforce ${opts.method || 'GET'} ${path.split('?')[0]}`;
   const res = await request(label, `${SF.base}${path}`, {
     ...opts,
-    headers: { Authorization: `Bearer ${SF.token}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${SF.token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
   });
   if (res.status === 204) return null;
   const text = await res.text();
-  if (!res.ok) throw new Error(`${label} -> ${res.status}: ${text.slice(0, 500)}`);
+  if (!res.ok) {
+    const err = new Error(`${label} -> ${res.status}: ${text.slice(0, 500)}`);
+    try {
+      err.sfErrors = JSON.parse(text);
+    } catch {}
+    throw err;
+  }
   return text ? JSON.parse(text) : null;
+}
+
+// Salesforce duplicate rules can refuse a create with DUPLICATES_DETECTED. Returns the
+// records Salesforce matched, best match first, or null when the error is something else.
+function duplicateMatches(err) {
+  const dup = (Array.isArray(err.sfErrors) ? err.sfErrors : []).find((e) => e && e.duplicateResult);
+  if (!dup) return null;
+  const records = (dup.duplicateResult.matchResults || [])
+    .flatMap((m) => m.matchRecords || [])
+    .map((r) => ({
+      id: (r.record && (r.record.Id || ((r.record.attributes && r.record.attributes.url) || '').split('/').pop())) || null,
+      confidence: r.matchConfidence,
+    }))
+    .filter((r) => r.id)
+    .sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+  return { allowSave: !!dup.duplicateResult.allowSave, records };
 }
 
 async function query(soql) {
   return (await sf(`/query?q=${encodeURIComponent(soql)}`)).records;
 }
 
-async function sfCreate(obj, data) {
+async function sfCreate(obj, data, headers) {
   if (CONFIG.dryRun) {
     console.log(`  [dry run] would create ${obj}:`, JSON.stringify(data));
     return `DRYRUN-${obj}`;
   }
-  return (await sf(`/sobjects/${obj}`, { method: 'POST', body: JSON.stringify(data) })).id;
+  return (await sf(`/sobjects/${obj}`, { method: 'POST', body: JSON.stringify(data), headers })).id;
 }
 
 async function sfUpdate(obj, id, data) {
@@ -331,17 +353,27 @@ async function resolveAccount(person, existingContact) {
 
   // No company (or company not found): create a new Account.
   const name = person.accountName || `${person.firstName} ${person.lastName}`.trim();
-  return sfCreate(
-    'Account',
-    compact({
-      Name: name,
-      BillingStreet: person.street,
-      BillingCity: person.city,
-      BillingState: person.state,
-      BillingPostalCode: person.postcode,
-      BillingCountry: person.country,
-    })
-  );
+  try {
+    return await sfCreate(
+      'Account',
+      compact({
+        Name: name,
+        BillingStreet: person.street,
+        BillingCity: person.city,
+        BillingState: person.state,
+        BillingPostalCode: person.postcode,
+        BillingCountry: person.country,
+      })
+    );
+  } catch (err) {
+    // Salesforce's duplicate rule found an Account with a near-identical name
+    // (e.g. "Acme Inc" vs "Acme, Inc."): file the buyer under that one instead.
+    const dup = duplicateMatches(err);
+    if (!dup || !dup.records.length) throw err;
+    const best = dup.records[0];
+    console.log(`  Salesforce matched existing Account ${best.id} (${best.confidence}% match) for "${name}"; using it`);
+    return best.id;
+  }
 }
 
 // ---------- Lead conversion ----------
@@ -469,7 +501,18 @@ async function upsertContact(person) {
   }
 
   const accountId = await resolveAccount(person, null);
-  const contactId = await sfCreate('Contact', { ...fields, AccountId: accountId });
+  const contactData = { ...fields, AccountId: accountId };
+  let contactId;
+  try {
+    contactId = await sfCreate('Contact', contactData);
+  } catch (err) {
+    // No Contact has this email, so this is a new person who only looks like an existing
+    // one (same name, say). Create them anyway when the duplicate rule allows it.
+    const dup = duplicateMatches(err);
+    if (!dup || !dup.allowSave) throw err;
+    console.log(`  Salesforce flagged a similar Contact; creating ${person.email} anyway`);
+    contactId = await sfCreate('Contact', contactData, { 'Sforce-Duplicate-Rule-Header': 'allowSave=true' });
+  }
   console.log(`  Created Contact ${contactId}`);
   return { contactId, accountId, how: 'new Contact' };
 }
