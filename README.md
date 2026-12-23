@@ -8,7 +8,7 @@ Runs every hour on GitHub Actions, as two syncs one after the other:
 For each WooCommerce order containing one of its products, a sync:
 
 1. Reads the person from the order's **shipping** details (name, company, address), with the billing email (WooCommerce has no shipping email) and the CFP ID. Blank shipping details fall back to billing.
-2. Finds the Salesforce Contact by that email and updates it, converts a matching open Lead, or creates a new Contact under an Account.
+2. Finds the Salesforce Contact by that email and updates it, converts a matching open Lead, or creates a new Contact under an Account. A Contact or Lead that already exists keeps its own name (the email may belong to whoever paid); only a new Contact gets the shipping name.
 3. Creates one Asset per matching line item, linked to the Contact, Account and Product2.
 4. Creates one Opportunity for the order (Closed Won). Its Amount is the sum of that sync's own line items (after discounts, before tax and shipping), so an order with products from both syncs is never counted twice.
 5. Marks the order as synced and adds a private order note.
