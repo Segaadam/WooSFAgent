@@ -321,7 +321,8 @@ function getCfpId(order) {
 }
 
 // The Salesforce Contact is the person in the order's SHIPPING details (name, company,
-// address). WooCommerce has no shipping email, so the billing email is used.
+// address). WooCommerce has no shipping email, so the billing email is used, and the
+// shipping name only goes on a newly created Contact (see upsertContact).
 // Any shipping detail left blank falls back to the billing one, as a group: the
 // name, the address and the company each come from one section, never a mix.
 function getPerson(order) {
@@ -483,6 +484,10 @@ async function upsertContact(person) {
     MailingCountry: person.country,
     ...(CONFIG.sfCfpField && person.cfpId ? { [CONFIG.sfCfpField]: person.cfpId } : {}),
   });
+  // A Contact or Lead found by email belongs to whoever owns that (billing) email,
+  // who may not be the shipping person, so its name is never changed: only new
+  // Contacts get the shipping name.
+  const { FirstName, LastName, ...keepName } = fields;
 
   const matches = await query(
     `SELECT Id, AccountId FROM Contact WHERE Email = '${soqlEscape(person.email)}' ORDER BY CreatedDate ASC LIMIT 5`
@@ -492,7 +497,7 @@ async function upsertContact(person) {
 
   if (existing) {
     const accountId = await resolveAccount(person, existing);
-    await sfUpdate('Contact', existing.Id, existing.AccountId ? fields : { ...fields, AccountId: accountId });
+    await sfUpdate('Contact', existing.Id, existing.AccountId ? keepName : { ...keepName, AccountId: accountId });
     console.log(`  Updated existing Contact ${existing.Id}`);
     return { contactId: existing.Id, accountId, how: 'existing Contact' };
   }
@@ -505,7 +510,7 @@ async function upsertContact(person) {
     const ownerId = await conversionOwner(lead);
     const converted = await convertLead(lead.Id, targetAccount, ownerId);
     console.log(`  Converted Lead ${lead.Id} to Contact ${converted.contactId}`);
-    await sfUpdate('Contact', converted.contactId, fields);
+    await sfUpdate('Contact', converted.contactId, keepName);
     return { ...converted, how: 'converted from Lead' };
   }
 
