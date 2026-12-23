@@ -320,20 +320,30 @@ function getCfpId(order) {
   return value || null;
 }
 
+// The Salesforce Contact is the person in the order's SHIPPING details (name, company,
+// address). WooCommerce has no shipping email, so the billing email is used, and the
+// shipping name only goes on a newly created Contact (see upsertContact).
+// Any shipping detail left blank falls back to the billing one, as a group: the
+// name, the address and the company each come from one section, never a mix.
 function getPerson(order) {
   const b = order.billing || {};
+  const s = order.shipping || {};
+  const name = clean(s.last_name) ? s : b;
+  const addr = clean(s.address_1) ? s : b;
+  const email = clean(b.email).toLowerCase();
+  const company = clean(s.company) || clean(b.company);
   return {
-    firstName: clean(b.first_name),
-    lastName: clean(b.last_name),
-    email: clean(b.email).toLowerCase(),
-    company: clean(b.company),
+    firstName: clean(name.first_name),
+    lastName: clean(name.last_name),
+    email,
+    company,
     // Account to file them under: a DOMAIN_ACCOUNTS match wins over the typed company name.
-    accountName: DOMAIN_ACCOUNTS[clean(b.email).toLowerCase().split('@')[1]] || clean(b.company),
-    street: [clean(b.address_1), clean(b.address_2)].filter(Boolean).join('\n'),
-    city: clean(b.city),
-    state: clean(b.state),
-    postcode: clean(b.postcode),
-    country: clean(b.country),
+    accountName: DOMAIN_ACCOUNTS[email.split('@')[1]] || company,
+    street: [clean(addr.address_1), clean(addr.address_2)].filter(Boolean).join('\n'),
+    city: clean(addr.city),
+    state: clean(addr.state),
+    postcode: clean(addr.postcode),
+    country: clean(addr.country),
     cfpId: getCfpId(order),
   };
 }
@@ -474,6 +484,10 @@ async function upsertContact(person) {
     MailingCountry: person.country,
     ...(CONFIG.sfCfpField && person.cfpId ? { [CONFIG.sfCfpField]: person.cfpId } : {}),
   });
+  // A Contact or Lead found by email belongs to whoever owns that (billing) email,
+  // who may not be the shipping person, so its name is never changed: only new
+  // Contacts get the shipping name.
+  const { FirstName, LastName, ...keepName } = fields;
 
   const matches = await query(
     `SELECT Id, AccountId FROM Contact WHERE Email = '${soqlEscape(person.email)}' ORDER BY CreatedDate ASC LIMIT 5`
@@ -483,7 +497,7 @@ async function upsertContact(person) {
 
   if (existing) {
     const accountId = await resolveAccount(person, existing);
-    await sfUpdate('Contact', existing.Id, existing.AccountId ? fields : { ...fields, AccountId: accountId });
+    await sfUpdate('Contact', existing.Id, existing.AccountId ? keepName : { ...keepName, AccountId: accountId });
     console.log(`  Updated existing Contact ${existing.Id}`);
     return { contactId: existing.Id, accountId, how: 'existing Contact' };
   }
@@ -496,7 +510,7 @@ async function upsertContact(person) {
     const ownerId = await conversionOwner(lead);
     const converted = await convertLead(lead.Id, targetAccount, ownerId);
     console.log(`  Converted Lead ${lead.Id} to Contact ${converted.contactId}`);
-    await sfUpdate('Contact', converted.contactId, fields);
+    await sfUpdate('Contact', converted.contactId, keepName);
     return { ...converted, how: 'converted from Lead' };
   }
 
@@ -651,7 +665,7 @@ async function ensureContactRole(oppId, contactId) {
 async function processOrder(order) {
   const person = getPerson(order);
   if (!person.email) throw new Error('Order has no billing email');
-  if (!person.lastName) throw new Error('Order has no billing last name');
+  if (!person.lastName) throw new Error('Order has no shipping or billing last name');
 
   const { contactId, accountId, how } = await upsertContact(person);
 
@@ -734,7 +748,8 @@ async function main() {
   const successes = [];
   const failures = [];
   for (const order of todo) {
-    console.log(`\nOrder #${order.number}: ${order.billing?.first_name} ${order.billing?.last_name}`);
+    const who = order.shipping && clean(order.shipping.last_name) ? order.shipping : order.billing || {};
+    console.log(`\nOrder #${order.number}: ${clean(who.first_name)} ${clean(who.last_name)}`);
     try {
       successes.push(`#${order.number}: ${await processOrder(order)}`);
     } catch (err) {
